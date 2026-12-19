@@ -36,6 +36,8 @@ const ENT_OVERLAY: usize = 0x10;
 const ENT_UID: usize = 0x38;
 const ENT_X: usize = 0x40;
 const ENT_Y: usize = 0x44;
+const ENT_ABS_X: usize = 0x48;
+const ENT_ABS_Y: usize = 0x4c;
 // Movable (libc++ layout)
 const MOV_MOVEY: usize = 0xec;
 const MOV_BUTTONS: usize = 0xf0;
@@ -142,11 +144,17 @@ unsafe fn state_ptr() -> *mut u8 {
 }
 
 unsafe fn abs_position(ent: *const u8) -> (f32, f32) {
+    // Entities attached to others (mounts, held items, chain/rope segments while climbing) store
+    // x/y relative to their overlay; chains are long overlay hierarchies, so walk all of it.
     let mut x: f32 = rd(ent, ENT_X);
     let mut y: f32 = rd(ent, ENT_Y);
     let mut overlay: *const u8 = rd(ent, ENT_OVERLAY);
     let mut depth = 0;
-    while !overlay.is_null() && depth < 8 {
+    while !overlay.is_null() {
+        if depth == 256 {
+            // Something is wrong (a cycle?): fall back to the game's cached absolute position.
+            return (rd(ent, ENT_ABS_X), rd(ent, ENT_ABS_Y));
+        }
         x += rd::<f32>(overlay, ENT_X);
         y += rd::<f32>(overlay, ENT_Y);
         overlay = rd(overlay, ENT_OVERLAY);
