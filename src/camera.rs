@@ -26,7 +26,10 @@ const DEFAULT_ZOOM: f32 = 13.5;
 
 // StateMemory
 const STATE_WIDTH: usize = 0x48;
+const STATE_SCREEN: usize = 0xc;
 const STATE_TIME_LEVEL: usize = 0xa44;
+/// `SCREEN.LEVEL`; the Lua mod's ON.FRAME callback only runs on this screen.
+const SCREEN_LEVEL: u32 = 12;
 const STATE_ITEMS: usize = 0x12f0;
 // Items
 const ITEMS_LEADER: usize = 0x0;
@@ -68,16 +71,19 @@ static mut LOOK_FRAMES: [i32; MAX_PLAYERS] = [0; MAX_PLAYERS];
 static mut ZOOM_CHANGED: bool = false;
 /// True while we own the camera (focused uid set to -1 by us).
 static mut ACTIVE: bool = false;
+static mut LAST_TIME_LEVEL: u32 = u32::MAX;
 
-/// Hand the camera back to the game: when we stop managing it (a player died and their slot
-/// emptied, level transition, ...) the focus would otherwise stay frozen where we last put it.
-unsafe fn release(camera: *mut u8, items: *const u8) {
+/// Stop managing the camera. With `restore_focus` (we stop mid-level, e.g. a co-op player died
+/// and their slot emptied) the camera is pointed back at a living player, otherwise the focus
+/// would stay frozen where we last put it. On other screens and at level start the game sets
+/// the camera up itself, so it is left alone.
+unsafe fn release(camera: *mut u8, items: *const u8, restore_focus: bool) {
     reset_zoom();
     if !ACTIVE {
         return;
     }
     ACTIVE = false;
-    if items.is_null() {
+    if !restore_focus || items.is_null() {
         return;
     }
     let mut fallback: Option<i32> = None;
@@ -248,10 +254,18 @@ unsafe fn apply_shared_camera(camera: *mut u8) {
         return;
     }
     let items: *const u8 = rd(state, STATE_ITEMS);
-    if items.is_null() || rd::<u32>(state, STATE_TIME_LEVEL) < 3 {
-        release(camera, items);
+    let time_level: u32 = rd(state, STATE_TIME_LEVEL);
+    // Like Lua ON.FRAME: only during a level (not camp, transition, menus, arena) and only when
+    // level time advanced (not paused, fading, or in a cutscene that stops the timer).
+    if rd::<u32>(state, STATE_SCREEN) != SCREEN_LEVEL || items.is_null() || time_level < 3 {
+        release(camera, items, false);
+        LAST_TIME_LEVEL = time_level;
         return;
     }
+    if time_level == LAST_TIME_LEVEL {
+        return;
+    }
+    LAST_TIME_LEVEL = time_level;
 
     let mut players: [*const u8; MAX_PLAYERS] = [core::ptr::null(); MAX_PLAYERS];
     let mut player_slots = 0;
@@ -263,7 +277,7 @@ unsafe fn apply_shared_camera(camera: *mut u8) {
     }
     // The Lua mod only runs in local co-op by default.
     if player_slots < 2 {
-        release(camera, items);
+        release(camera, items, true);
         return;
     }
 
@@ -304,7 +318,7 @@ unsafe fn apply_shared_camera(camera: *mut u8) {
         count += 1;
     }
     if count == 0 {
-        release(camera, items);
+        release(camera, items, true);
         return;
     }
     mid_x /= count as f32;
