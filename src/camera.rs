@@ -33,6 +33,7 @@ const ITEMS_LEADER: usize = 0x0;
 const ITEMS_PLAYERS: usize = 0x8;
 // Entity
 const ENT_OVERLAY: usize = 0x10;
+const ENT_UID: usize = 0x38;
 const ENT_X: usize = 0x40;
 const ENT_Y: usize = 0x44;
 // Movable (libc++ layout)
@@ -54,6 +55,37 @@ const CHAR_STATE_EXITING: u8 = 21;
 const BUTTON_DOOR: u8 = 1 << 5;
 static mut LOOK_FRAMES: [i32; MAX_PLAYERS] = [0; MAX_PLAYERS];
 static mut ZOOM_CHANGED: bool = false;
+/// True while we own the camera (focused uid set to -1 by us).
+static mut ACTIVE: bool = false;
+
+/// Hand the camera back to the game: when we stop managing it (a player died and their slot
+/// emptied, level transition, ...) the focus would otherwise stay frozen where we last put it.
+unsafe fn release(camera: *mut u8, items: *const u8) {
+    reset_zoom();
+    if !ACTIVE {
+        return;
+    }
+    ACTIVE = false;
+    if items.is_null() {
+        return;
+    }
+    let mut fallback: Option<i32> = None;
+    for i in 0..MAX_PLAYERS {
+        let p: *const u8 = rd(items, ITEMS_PLAYERS + i * 8);
+        if p.is_null() {
+            continue;
+        }
+        let uid: i32 = rd(p, ENT_UID);
+        if rd::<u8>(p, MOV_HEALTH) > 0 {
+            wr::<i32>(camera, CAM_FOCUSED_UID, uid);
+            return;
+        }
+        fallback.get_or_insert(uid);
+    }
+    if let Some(uid) = fallback {
+        wr::<i32>(camera, CAM_FOCUSED_UID, uid);
+    }
+}
 
 unsafe fn set_zoom(level: f32) {
     let text = getRegionAddress(Region::Text) as usize;
@@ -178,12 +210,9 @@ unsafe fn apply_shared_camera(camera: *mut u8) {
     if state.is_null() {
         return;
     }
-    if rd::<u32>(state, STATE_TIME_LEVEL) < 3 {
-        reset_zoom();
-        return;
-    }
     let items: *const u8 = rd(state, STATE_ITEMS);
-    if items.is_null() {
+    if items.is_null() || rd::<u32>(state, STATE_TIME_LEVEL) < 3 {
+        release(camera, items);
         return;
     }
 
@@ -197,7 +226,7 @@ unsafe fn apply_shared_camera(camera: *mut u8) {
     }
     // The Lua mod only runs in local co-op by default.
     if player_slots < 2 {
-        reset_zoom();
+        release(camera, items);
         return;
     }
 
@@ -238,7 +267,7 @@ unsafe fn apply_shared_camera(camera: *mut u8) {
         count += 1;
     }
     if count == 0 {
-        reset_zoom();
+        release(camera, items);
         return;
     }
     mid_x /= count as f32;
@@ -279,6 +308,7 @@ unsafe fn apply_shared_camera(camera: *mut u8) {
         set_zoom(DEFAULT_ZOOM);
     }
 
+    ACTIVE = true;
     wr::<i32>(camera, CAM_FOCUSED_UID, -1);
     wr::<f32>(camera, CAM_FOCUS_X, mid_x);
     wr::<f32>(camera, CAM_FOCUS_Y, mid_y + shift_y);
