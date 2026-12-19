@@ -4,7 +4,7 @@
 //! Addresses and struct offsets were found in the 1.28 Switch binary. The struct layouts follow
 //! Overlunky's, adjusted for libc++ container sizes where they differ from MSVC.
 //!
-//! Door teleport: skips players riding or being carried (no detach), and has no sound/particles.
+//! Door teleport: detaches the player (mount, being carried) and plays the teleport sound; no particles.
 
 use core::arch::asm;
 use skyline::hooks::{getRegionAddress, Region};
@@ -47,6 +47,15 @@ const MOV_HEALTH: usize = 0x127;
 const CAM_FOCUS_X: usize = 0x2c;
 const CAM_FOCUS_Y: usize = 0x30;
 const CAM_FOCUSED_UID: usize = 0x54;
+
+/// `play_sound(Entity*, SOUNDID)`: plays a sound effect attached to an entity (calls the sound
+/// manager, then the entity's `set_as_sound_source` virtual).
+const PLAY_SOUND_AT_ENTITY_OFFSET: usize = 0x12958;
+/// "event:/Shared/Teleport" is registered as sound id 0xa1 (see 0x2bb614).
+const SOUND_SHARED_TELEPORT: u32 = 0xa1;
+/// `Entity::remove_item(Entity*, bool autokill_check)` vtable slot: Overlunky index 21, +1 for the
+/// second destructor slot in the Itanium ABI.
+const VT_REMOVE_ITEM: usize = 22 * 8;
 
 const MAX_PLAYERS: usize = 4;
 const CHAR_STATE_ENTERING: u8 = 19;
@@ -170,7 +179,6 @@ unsafe fn door_teleport(players: &[*const u8; MAX_PLAYERS]) {
             || in_door(p)
             || rd::<u8>(p, MOV_BUTTONS) & BUTTON_DOOR == 0
             || rd::<u8>(p, MOV_HEALTH) < 1
-            || !rd::<*const u8>(p, ENT_OVERLAY).is_null()
         {
             continue;
         }
@@ -193,12 +201,33 @@ unsafe fn door_teleport(players: &[*const u8; MAX_PLAYERS]) {
                 continue;
             }
             let p = p as *mut u8;
+            detach(p);
             wr::<f32>(p, ENT_X, tx);
             wr::<f32>(p, ENT_Y, ty);
             wr::<f32>(p, MOV_VELX, 0.0);
             wr::<f32>(p, MOV_VELY, 0.0);
+            play_sound_at(p, SOUND_SHARED_TELEPORT);
         }
     }
+}
+
+unsafe fn play_sound_at(ent: *mut u8, sound: u32) {
+    let text = getRegionAddress(Region::Text) as usize;
+    let f: extern "C" fn(*mut u8, u32) -> *mut u8 =
+        core::mem::transmute(text + PLAY_SOUND_AT_ENTITY_OFFSET);
+    f(ent, sound);
+}
+
+/// Overlunky's `Entity::detach(false)`: `overlay->remove_item(this, false)`.
+unsafe fn detach(ent: *mut u8) {
+    let overlay: *mut u8 = rd(ent, ENT_OVERLAY);
+    if overlay.is_null() {
+        return;
+    }
+    let vtable: *const usize = rd(overlay, 0);
+    let remove_item: extern "C" fn(*mut u8, *mut u8, bool) =
+        core::mem::transmute(*vtable.add(VT_REMOVE_ITEM / 8));
+    remove_item(overlay, ent, false);
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
