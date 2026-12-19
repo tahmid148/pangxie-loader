@@ -9,6 +9,7 @@ use std::{
 
 use skyline::{install_hook, libc};
 
+mod camera;
 mod tegra_dds;
 
 #[repr(C)]
@@ -118,4 +119,5 @@ unsafe extern "C" fn get_errno() -> *const i64 {
 pub fn main() {
     assert_eq!(std::mem::size_of::<FileInfo>(), 0x18);
     install_hook!(read_encrypted_file);
+    camera::install();
 }

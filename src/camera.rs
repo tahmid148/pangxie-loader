@@ -1,0 +1,193 @@
+//! Shared co-op camera, ported from the "Co-op Shared Camera" Lua mod (v1.3, JABrules)
+//! for Spelunky 2 Switch 1.28.
+//!
+//! Addresses and struct offsets were found in the 1.28 Switch binary. The struct layouts follow
+//! Overlunky's, adjusted for libc++ container sizes where they differ from MSVC.
+//!
+//! Not ported yet: zoom (needs the renderer located) and the door teleport.
+
+use core::arch::asm;
+use skyline::hooks::{getRegionAddress, Region};
+
+/// `Camera::update(Camera*)`: runs every frame and moves the camera toward its focus.
+#[allow(dead_code)]
+const CAMERA_UPDATE_OFFSET: usize = 0x2463d0;
+/// GOT slot whose target holds the base that is added to the thread-local state offset.
+const STATE_BASE_GOT_OFFSET: usize = 0x15a14b00;
+/// Local-exec TLS offset of the thread's state offset (see `movk x0, #0x2000; mrs tpidr_el0`).
+const STATE_TLS_OFFSET: usize = 0x2000;
+
+// StateMemory
+const STATE_TIME_LEVEL: usize = 0xa44;
+const STATE_ITEMS: usize = 0x12f0;
+const STATE_CAMERA: usize = 0x13b0;
+// Items
+const ITEMS_LEADER: usize = 0x0;
+const ITEMS_PLAYERS: usize = 0x8;
+// Entity
+const ENT_OVERLAY: usize = 0x10;
+const ENT_X: usize = 0x40;
+const ENT_Y: usize = 0x44;
+// Movable (libc++ layout)
+const MOV_MOVEY: usize = 0xec;
+const MOV_VELX: usize = 0x118;
+const MOV_VELY: usize = 0x11c;
+const MOV_HEALTH: usize = 0x127;
+// Camera
+const CAM_FOCUS_X: usize = 0x2c;
+const CAM_FOCUS_Y: usize = 0x30;
+const CAM_FOCUSED_UID: usize = 0x54;
+
+const MAX_PLAYERS: usize = 4;
+static mut LOOK_FRAMES: [i32; MAX_PLAYERS] = [0; MAX_PLAYERS];
+
+unsafe fn rd<T: Copy>(base: *const u8, off: usize) -> T {
+    (base.add(off) as *const T).read_unaligned()
+}
+
+unsafe fn wr<T>(base: *mut u8, off: usize, v: T) {
+    (base.add(off) as *mut T).write_unaligned(v)
+}
+
+unsafe fn state_ptr() -> *mut u8 {
+    let text = getRegionAddress(Region::Text) as usize;
+    let var = *((text + STATE_BASE_GOT_OFFSET) as *const usize);
+    if var == 0 {
+        return core::ptr::null_mut();
+    }
+    let base = *(var as *const usize);
+    let tp: usize;
+    asm!("mrs {}, tpidr_el0", out(reg) tp);
+    let off = *((tp + STATE_TLS_OFFSET) as *const usize);
+    if base == 0 || off == 0 {
+        return core::ptr::null_mut();
+    }
+    (base + off) as *mut u8
+}
+
+unsafe fn abs_position(ent: *const u8) -> (f32, f32) {
+    let mut x: f32 = rd(ent, ENT_X);
+    let mut y: f32 = rd(ent, ENT_Y);
+    let mut overlay: *const u8 = rd(ent, ENT_OVERLAY);
+    let mut depth = 0;
+    while !overlay.is_null() && depth < 8 {
+        x += rd::<f32>(overlay, ENT_X);
+        y += rd::<f32>(overlay, ENT_Y);
+        overlay = rd(overlay, ENT_OVERLAY);
+        depth += 1;
+    }
+    (x, y)
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+unsafe fn apply_shared_camera(camera: *mut u8) {
+    let state = state_ptr();
+    if state.is_null() || rd::<u32>(state, STATE_TIME_LEVEL) < 3 {
+        return;
+    }
+    let items: *const u8 = rd(state, STATE_ITEMS);
+    if items.is_null() {
+        return;
+    }
+
+    let mut players: [*const u8; MAX_PLAYERS] = [core::ptr::null(); MAX_PLAYERS];
+    let mut player_slots = 0;
+    for i in 0..MAX_PLAYERS {
+        players[i] = rd(items, ITEMS_PLAYERS + i * 8);
+        if !players[i].is_null() {
+            player_slots += 1;
+        }
+    }
+    // The Lua mod only runs in local co-op by default.
+    if player_slots < 2 {
+        return;
+    }
+
+    let mut pos = [(0f32, 0f32); MAX_PLAYERS];
+    let mut alive = [false; MAX_PLAYERS];
+    let (mut mid_x, mut mid_y, mut count) = (0f32, 0f32, 0u32);
+    let mut shift_y = 0f32;
+
+    for i in 0..MAX_PLAYERS {
+        let p = players[i];
+        if p.is_null() || rd::<u8>(p, MOV_HEALTH) == 0 {
+            continue;
+        }
+        alive[i] = true;
+        pos[i] = abs_position(p);
+
+        let vx: f32 = rd(p, MOV_VELX);
+        let vy: f32 = rd(p, MOV_VELY);
+        let movey: f32 = rd(p, MOV_MOVEY);
+        if vx * vx + vy * vy > 0.00001 || movey.abs() < 0.5 {
+            LOOK_FRAMES[i] = 0;
+        } else if movey > 0.0 {
+            LOOK_FRAMES[i] += 1;
+            if LOOK_FRAMES[i] > 40 {
+                shift_y += 4.0;
+            }
+        } else {
+            LOOK_FRAMES[i] -= 1;
+            if LOOK_FRAMES[i] < -40 {
+                shift_y -= 4.0;
+            }
+        }
+
+        mid_x += pos[i].0;
+        mid_y += pos[i].1;
+        count += 1;
+    }
+    if count == 0 {
+        return;
+    }
+    mid_x /= count as f32;
+    mid_y /= count as f32;
+
+    let (mut max_dx, mut max_dy) = (0f32, 0f32);
+    for i in 0..MAX_PLAYERS {
+        for j in 0..MAX_PLAYERS {
+            if i != j && alive[i] && alive[j] {
+                max_dx = max_dx.max((pos[i].0 - pos[j].0).abs());
+                max_dy = max_dy.max((pos[i].1 - pos[j].1).abs());
+            }
+        }
+    }
+    let max_dist = max_dx.max(max_dy * 1.77777);
+
+    if max_dist > 5.0 {
+        // Without zoom, keep the camera within reach of the leader (the mod's max distance at
+        // full zoom-out is 10 tiles; use the smaller limit until zoom is ported).
+        let max_from_leader = 6.6f32;
+        let leader = rd::<u8>(items, ITEMS_LEADER) as usize;
+        let leader = if leader < MAX_PLAYERS && alive[leader] {
+            leader
+        } else {
+            (0..MAX_PLAYERS).find(|&i| alive[i]).unwrap_or(0)
+        };
+        let (lx, ly) = pos[leader];
+        let d = ((lx - mid_x).powi(2) + (ly - mid_y).powi(2)).sqrt();
+        if d > max_from_leader {
+            mid_x = lerp(lx, mid_x, max_from_leader / d);
+            mid_y = lerp(ly, mid_y, max_from_leader / d);
+        }
+    }
+
+    wr::<i32>(camera, CAM_FOCUSED_UID, -1);
+    wr::<f32>(camera, CAM_FOCUS_X, mid_x);
+    wr::<f32>(camera, CAM_FOCUS_Y, mid_y + shift_y);
+}
+
+#[skyline::hook(offset = 0x2463d0)] // CAMERA_UPDATE_OFFSET
+unsafe fn camera_update(camera: *mut u8) {
+    if !camera.is_null() {
+        apply_shared_camera(camera);
+    }
+    call_original!(camera)
+}
+
+pub fn install() {
+    skyline::install_hook!(camera_update);
+}
