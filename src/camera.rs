@@ -4,7 +4,7 @@
 //! Addresses and struct offsets were found in the 1.28 Switch binary. The struct layouts follow
 //! Overlunky's, adjusted for libc++ container sizes where they differ from MSVC.
 //!
-//! Not ported yet: zoom (needs the renderer located) and the door teleport.
+//! Not ported yet: the door teleport.
 
 use core::arch::asm;
 use skyline::hooks::{getRegionAddress, Region};
@@ -17,10 +17,17 @@ const STATE_BASE_GOT_OFFSET: usize = 0x15a14b00;
 /// Local-exec TLS offset of the thread's state offset (see `movk x0, #0x2000; mrs tpidr_el0`).
 const STATE_TLS_OFFSET: usize = 0x2000;
 
+/// `GameAPI*` global (returned by the getter at 0x30b930); `renderer` is at +0x10 and the game
+/// writes 13.5 to `renderer + 0x80558` when it resets the zoom, i.e. Overlunky's `target_zoom`.
+const GAME_API_GLOBAL_OFFSET: usize = 0x1604c088;
+const GAME_API_RENDERER: usize = 0x10;
+const RENDERER_TARGET_ZOOM: usize = 0x80558;
+const DEFAULT_ZOOM: f32 = 13.5;
+
 // StateMemory
+const STATE_WIDTH: usize = 0x48;
 const STATE_TIME_LEVEL: usize = 0xa44;
 const STATE_ITEMS: usize = 0x12f0;
-const STATE_CAMERA: usize = 0x13b0;
 // Items
 const ITEMS_LEADER: usize = 0x0;
 const ITEMS_PLAYERS: usize = 0x8;
@@ -40,6 +47,28 @@ const CAM_FOCUSED_UID: usize = 0x54;
 
 const MAX_PLAYERS: usize = 4;
 static mut LOOK_FRAMES: [i32; MAX_PLAYERS] = [0; MAX_PLAYERS];
+static mut ZOOM_CHANGED: bool = false;
+
+unsafe fn set_zoom(level: f32) {
+    let text = getRegionAddress(Region::Text) as usize;
+    let game_api = *((text + GAME_API_GLOBAL_OFFSET) as *const *mut u8);
+    if game_api.is_null() {
+        return;
+    }
+    let renderer: *mut u8 = rd(game_api, GAME_API_RENDERER);
+    if renderer.is_null() {
+        return;
+    }
+    wr::<f32>(renderer, RENDERER_TARGET_ZOOM, level);
+    ZOOM_CHANGED = level != DEFAULT_ZOOM;
+}
+
+/// Put the zoom back once, after we stop managing the camera (level transition, co-op ended).
+unsafe fn reset_zoom() {
+    if ZOOM_CHANGED {
+        set_zoom(DEFAULT_ZOOM);
+    }
+}
 
 unsafe fn rd<T: Copy>(base: *const u8, off: usize) -> T {
     (base.add(off) as *const T).read_unaligned()
@@ -85,7 +114,11 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 
 unsafe fn apply_shared_camera(camera: *mut u8) {
     let state = state_ptr();
-    if state.is_null() || rd::<u32>(state, STATE_TIME_LEVEL) < 3 {
+    if state.is_null() {
+        return;
+    }
+    if rd::<u32>(state, STATE_TIME_LEVEL) < 3 {
+        reset_zoom();
         return;
     }
     let items: *const u8 = rd(state, STATE_ITEMS);
@@ -103,6 +136,7 @@ unsafe fn apply_shared_camera(camera: *mut u8) {
     }
     // The Lua mod only runs in local co-op by default.
     if player_slots < 2 {
+        reset_zoom();
         return;
     }
 
@@ -141,6 +175,7 @@ unsafe fn apply_shared_camera(camera: *mut u8) {
         count += 1;
     }
     if count == 0 {
+        reset_zoom();
         return;
     }
     mid_x /= count as f32;
@@ -158,9 +193,13 @@ unsafe fn apply_shared_camera(camera: *mut u8) {
     let max_dist = max_dx.max(max_dy * 1.77777);
 
     if max_dist > 5.0 {
-        // Without zoom, keep the camera within reach of the leader (the mod's max distance at
-        // full zoom-out is 10 tiles; use the smaller limit until zoom is ported).
-        let max_from_leader = 6.6f32;
+        let (max_zoom, max_from_leader) = if rd::<u32>(state, STATE_WIDTH) < 4 {
+            (23.08f32, 6.6f32)
+        } else {
+            (29.87f32, 10.0f32)
+        };
+        set_zoom(lerp(DEFAULT_ZOOM, max_zoom, (max_dist - 5.0) / 25.0).min(max_zoom));
+
         let leader = rd::<u8>(items, ITEMS_LEADER) as usize;
         let leader = if leader < MAX_PLAYERS && alive[leader] {
             leader
@@ -173,6 +212,8 @@ unsafe fn apply_shared_camera(camera: *mut u8) {
             mid_x = lerp(lx, mid_x, max_from_leader / d);
             mid_y = lerp(ly, mid_y, max_from_leader / d);
         }
+    } else {
+        set_zoom(DEFAULT_ZOOM);
     }
 
     wr::<i32>(camera, CAM_FOCUSED_UID, -1);
