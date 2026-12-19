@@ -40,10 +40,22 @@ cargo skyline build --release
 
 ## Install
 
-1. Copy skyline (`subsdk9` and `main.npdm`) to `sd:/atmosphere/contents/01007EC013ABC000/exefs`
+1. Copy skyline's `subsdk9` to `sd:/atmosphere/contents/01007EC013ABC000/exefs`, along with a `main.npdm` built for
+   Spelunky 2 (see below). Do **not** use the `main.npdm` that ships with Skyline: it is made for Smash Ultimate and
+   drops Spelunky's own memory flags.
 2. Copy `libpangxie_loader.nro` to `sd:/atmosphere/contents/01007EC013ABC000/romfs/skyline/plugins`
 
 (Alternatively use `cargo skyline install` to install from source)
+
+#### Building `main.npdm`
+
+Dump the game's ExeFS (e.g. with nxdumptool) and run:
+
+```
+python3 tools/patch_npdm.py <dumped main.npdm> <skyline cross.npdm> main.npdm
+```
+
+This keeps the game's own settings, adds the syscalls Skyline needs and grants SD card access.
 
 #### Run With Logging
 
