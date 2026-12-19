@@ -2,8 +2,17 @@
 
 A crabby modloader for Spelunky 2 on the Switch.
 
-Only supports Switch version 1.25, but significantly motivated and skilled parties could quite easily port
-to new versions by updating the offset on `src/lib.rs` line 65.
+Only supports Switch version 1.28 (update v524288). Other versions need a different offset in `src/lib.rs`:
+
+| Game version | `read_encrypted_file` offset |
+|---|---|
+| 1.22.2a [v0] | 0x332100 |
+| 1.23 [v196608] | 0x31f7a0 |
+| 1.25 [v262144] | 0x31db90 |
+| 1.25.2c [v327680] | 0x31f5e0 |
+| 1.28 [v524288] | 0x323590 |
+
+Offsets from CaseyBakey in jam1garner/pangxie-loader#1.
 
 Latest downloads can be found in [Releases](https://github.com/jam1garner/pangxie-loader/releases).
 
