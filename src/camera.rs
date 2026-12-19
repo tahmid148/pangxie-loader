@@ -4,7 +4,7 @@
 //! Addresses and struct offsets were found in the 1.28 Switch binary. The struct layouts follow
 //! Overlunky's, adjusted for libc++ container sizes where they differ from MSVC.
 //!
-//! Not ported yet: the door teleport.
+//! Door teleport: skips players riding or being carried (no detach), and has no sound/particles.
 
 use core::arch::asm;
 use skyline::hooks::{getRegionAddress, Region};
@@ -37,6 +37,8 @@ const ENT_X: usize = 0x40;
 const ENT_Y: usize = 0x44;
 // Movable (libc++ layout)
 const MOV_MOVEY: usize = 0xec;
+const MOV_BUTTONS: usize = 0xf0;
+const MOV_STATE: usize = 0x124;
 const MOV_VELX: usize = 0x118;
 const MOV_VELY: usize = 0x11c;
 const MOV_HEALTH: usize = 0x127;
@@ -46,6 +48,10 @@ const CAM_FOCUS_Y: usize = 0x30;
 const CAM_FOCUSED_UID: usize = 0x54;
 
 const MAX_PLAYERS: usize = 4;
+const CHAR_STATE_ENTERING: u8 = 19;
+const CHAR_STATE_EXITING: u8 = 21;
+/// Lua `test_flag(buttons, 6)`: the Door button.
+const BUTTON_DOOR: u8 = 1 << 5;
 static mut LOOK_FRAMES: [i32; MAX_PLAYERS] = [0; MAX_PLAYERS];
 static mut ZOOM_CHANGED: bool = false;
 
@@ -108,6 +114,61 @@ unsafe fn abs_position(ent: *const u8) -> (f32, f32) {
     (x, y)
 }
 
+unsafe fn in_door(p: *const u8) -> bool {
+    let st: u8 = rd(p, MOV_STATE);
+    st == CHAR_STATE_ENTERING || st == CHAR_STATE_EXITING
+}
+
+/// Port of the Lua mod's door teleport: while at least one player is in a doorway and another is
+/// not, a player pressing Door is moved to the closest player who is in a doorway.
+unsafe fn door_teleport(players: &[*const u8; MAX_PLAYERS]) {
+    let (mut any_in, mut any_out) = (false, false);
+    for &p in players.iter().filter(|p| !p.is_null()) {
+        if in_door(p) {
+            any_in = true;
+        } else {
+            any_out = true;
+        }
+    }
+    if !(any_in && any_out) {
+        return;
+    }
+    for &p in players.iter() {
+        if p.is_null()
+            || in_door(p)
+            || rd::<u8>(p, MOV_BUTTONS) & BUTTON_DOOR == 0
+            || rd::<u8>(p, MOV_HEALTH) < 1
+            || !rd::<*const u8>(p, ENT_OVERLAY).is_null()
+        {
+            continue;
+        }
+        let (x, y) = abs_position(p);
+        let mut best: Option<(f32, f32)> = None;
+        let mut best_d = f32::MAX;
+        for &q in players.iter() {
+            if q.is_null() || !in_door(q) {
+                continue;
+            }
+            let (qx, qy) = abs_position(q);
+            let d = (qx - x).powi(2) + (qy - y).powi(2);
+            if d < best_d {
+                best_d = d;
+                best = Some((qx, qy));
+            }
+        }
+        if let Some((tx, ty)) = best {
+            if best_d < 16.0 {
+                continue;
+            }
+            let p = p as *mut u8;
+            wr::<f32>(p, ENT_X, tx);
+            wr::<f32>(p, ENT_Y, ty);
+            wr::<f32>(p, MOV_VELX, 0.0);
+            wr::<f32>(p, MOV_VELY, 0.0);
+        }
+    }
+}
+
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
@@ -139,6 +200,8 @@ unsafe fn apply_shared_camera(camera: *mut u8) {
         reset_zoom();
         return;
     }
+
+    door_teleport(&players);
 
     let mut pos = [(0f32, 0f32); MAX_PLAYERS];
     let mut alive = [false; MAX_PLAYERS];
