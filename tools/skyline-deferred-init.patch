@@ -1,0 +1,79 @@
+From c86efd37f6c15a5ea1d9f83ff07dac7cfdd4ed1a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 00:49:30 +0000
+Subject: [PATCH] Defer skyline_main to nnMain; make TCP logger opt-in
+
+---
+ source/main.cpp | 33 +++++++++++++++++++++++++--------
+ 1 file changed, 25 insertions(+), 8 deletions(-)
+
+diff --git a/source/main.cpp b/source/main.cpp
+index c005c03..a51d2ea 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -89,27 +89,24 @@ Result nn_ro_init() {
+ }
+ 
+ void skyline_main() {
+-    // populate our own process handle
+-    envSetOwnProcessHandle(skyline::proc_handle::Get());
+-
+-    // init hooking setup
+-    A64HookInit();
+-
++#ifdef SKYLINE_TCP_LOGGER
+     // Initialize sockets directly before hooks are installed, so the call
+     // reaches the nn::socket::Initialize before it is stubbed
+     skyline::logger::skyline_socket_init();
+ 
+     // Prevent the game from re-initializing or finalizing sockets
+     skyline::logger::setup_socket_hooks();
++#endif
+ 
+     // initialize logger
+     nn::fs::MountSdCardForDebug("sd");
+-    skyline::logger::s_Instance = new skyline::logger::DualLogger();
+     skyline::logger::s_Instance->StartThread();
+     skyline::logger::s_Instance->Log("[skyline_main] Beginning initialization.\n");
+ 
+     // Start TCP accept on background thread (blocks until a client connects)
++#ifdef SKYLINE_TCP_LOGGER
+     skyline::logger::start_listen_thread();
++#endif
+ 
+     // override exception handler to dump info
+     nn::os::SetUserExceptionHandler(exception_handler, exception_handler_stack, sizeof(exception_handler_stack),
+@@ -138,9 +135,29 @@ void skyline_main() {
+                                            skyline::utils::g_MainHeapAddr);
+ }
+ 
++// Newer SDKs (e.g. Spelunky 2 1.28) have not finished initialising nnSdk (fs mount table,
++// socket heap, ...) when module initialisers run, so everything that touches the SDK is
++// deferred until the game's nnMain is entered.
++extern "C" void nnMain();
++static void (*nnMainImpl)();
++
++static void deferred_nnMain() {
++    skyline_main();
++    nnMainImpl();
++}
++
+ extern "C" void skyline_init() {
+     skyline::utils::init();
+     virtmemSetup();  // needed for libnx JIT
+ 
+-    skyline_main();
++    // populate our own process handle
++    envSetOwnProcessHandle(skyline::proc_handle::Get());
++
++    // init hooking setup
++    A64HookInit();
++
++    // messages are only queued until the logger thread starts in skyline_main
++    skyline::logger::s_Instance = new skyline::logger::DualLogger();
++
++    A64HookFunction(reinterpret_cast<void*>(nnMain), reinterpret_cast<void*>(deferred_nnMain), (void**)&nnMainImpl);
+ }
+-- 
+2.43.0
+
