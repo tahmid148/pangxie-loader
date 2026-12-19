@@ -45,7 +45,8 @@ fn read_file(game_path: &str, mod_folder: &Path) -> Option<Vec<u8>> {
 }
 
 fn read_any_file(game_path: &str, mods_folder: &Path) -> Option<Vec<u8>> {
-    for mod_folder in fs::read_dir(mods_folder).unwrap() {
+    // A missing mods folder must not panic: that would abort the game on boot.
+    for mod_folder in fs::read_dir(mods_folder).ok()? {
         if let Ok(mod_folder) = mod_folder {
             if mod_folder
                 .file_type()

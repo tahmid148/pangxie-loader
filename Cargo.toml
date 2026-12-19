@@ -11,7 +11,8 @@ titleid = "01007EC013ABC000"
 crate-type = ["cdylib"]
 
 [dependencies]
-skyline = { git = "https://github.com/ultimate-research/skyline-rs.git" }
+# Pinned: newer skyline-rs needs a newer cargo-skyline toolchain than 3.2.0 ships
+skyline = { git = "https://github.com/ultimate-research/skyline-rs.git", rev = "9bc51b01ff7d10026f683b2e382e5010fa8d5b7a" }
 tegra_swizzle = "0.1"
 image = "0.23.14"
 binrw = "0.8.0"
